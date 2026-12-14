@@ -1,0 +1,62 @@
+--- a/lib/src/main/java/dev/tramp/android/TrampClient.kt
++++ b/lib/src/main/java/dev/tramp/android/TrampClient.kt
+@@ -52,6 +52,7 @@
+     private val streams = ConcurrentHashMap<String, StreamOwner>()
+     private val pendingWrites = ConcurrentHashMap<String, CompletableFuture<WriteOutcome>>()
+     private val earlyCompletions = ConcurrentHashMap<String, WriteOutcome>()
++    private val writeCompletionLock = Any()
+     private val pendingScans = ConcurrentHashMap<String, CompletableFuture<Unit>>()
+     private val completedScans = HashSet<String>()
+     private val scanLock = Any()
+@@ -417,18 +418,13 @@
+     }
+ 
+     internal fun registerWrite(writeId: String, future: CompletableFuture<WriteOutcome>) {
+-        // A completion can arrive before the acceptance response is processed; keep it.
+-        val early = earlyCompletions.remove(writeId)
+-        if (early != null) {
+-            future.complete(early)
+-            return
+-        }
+-        pendingWrites[writeId] = future
+-        val raced = earlyCompletions.remove(writeId)
+-        if (raced != null) {
+-            pendingWrites.remove(writeId)
+-            future.complete(raced)
+-        }
++        val early = synchronized(writeCompletionLock) {
++            earlyCompletions.remove(writeId).also { outcome ->
++                if (outcome == null) pendingWrites[writeId] = future
++            }
++        }
++        // Completing a future may invoke application callbacks; never do so under the lock.
++        if (early != null) future.complete(early)
+     }
+ 
+     internal fun cancelWriteTracking(writeId: String) {
+@@ -563,14 +559,17 @@
+                         )
+                     }
+                     val outcome = WriteOutcome(state, error)
+-                    val future = pendingWrites.remove(writeId)
+-                    if (future != null) {
+-                        future.complete(outcome)
+-                    } else {
+-                        if (earlyCompletions.size > 256) earlyCompletions.clear()
+-                        earlyCompletions[writeId] = outcome
+-                    }
+-                }
++                    val future = synchronized(writeCompletionLock) {
++                        pendingWrites.remove(writeId).also { pending ->
++                            if (pending == null) {
++                                if (earlyCompletions.size > 256) earlyCompletions.clear()
++                                earlyCompletions[writeId] = outcome
++                            }
++                        }
++                    }
++                    future?.complete(outcome)
++                }
++
+                 "client.read_lease_expired" -> {
+                     val ids = body.requiredArray("lease_ids").mapNotNull { (it as? Json.Str)?.value }.toSet()
+                     for (device in devices.values) device.onLeasesExpired(ids)
